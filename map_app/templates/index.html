@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hệ thống Quản lý Tai nạn Giao thông VN 2025</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; padding: 0; display: flex; height: 100vh; }
+        #map { width: 75%; height: 100%; position: relative; }
+        #dashboard { width: 25%; height: 100%; overflow-y: auto; padding: 15px; box-shadow: -3px 0 6px rgba(0,0,0,0.1); box-sizing: border-box; background: #f8f9fa; }
+        h2 { border-bottom: 2px solid #eee; padding-bottom: 5px; margin-top: 0; }
+        .form-group { margin-bottom: 12px; }
+        .form-group label { display: block; margin-bottom: 5px; font-weight: bold; font-size: 14px; }
+        .form-group input, .form-group select { width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
+        .form-group button { width: 100%; padding: 10px; background-color: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; }
+        .form-group button:hover { background-color: #0056b3; }
+        #reset-button { background-color: #6c757d; margin-top: 5px; }
+        #reset-button:hover { background-color: #5a6268; }
+        .new-accident-popup .leaflet-popup-content-wrapper { padding: 0; border-radius: 8px; }
+        .new-accident-popup .leaflet-popup-content { padding: 15px; margin: 0; }
+        .new-accident-popup h4 { margin: 0 0 10px 0; font-size: 16px; }
+        .new-accident-popup small { display: block; margin-bottom: 10px; color: #666; }
+        .new-accident-popup select, .new-accident-popup input, .new-accident-popup textarea { width: 100%; margin-bottom: 10px; padding: 8px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 4px; }
+        .new-accident-popup button { width: 100%; padding: 8px; background: #28a745; color: white; border: 0; border-radius: 4px; cursor: pointer; }
+        #loading { position: fixed; top: 10px; left: 10px; background: rgba(0,0,0,0.8); color: white; padding: 10px 15px; border-radius: 6px; font-size: 14px; display: none; z-index: 10000; }
+
+        /* Nút điều khiển */
+        .control-buttons {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .control-btn {
+            background: white;
+            border: 2px solid rgba(0,0,0,0.2);
+            border-radius: 4px;
+            width: 36px;
+            height: 36px;
+            text-align: center;
+            line-height: 32px;
+            font-size: 18px;
+            cursor: pointer;
+            box-shadow: 0 1px 5px rgba(0,0,0,0.3);
+            user-select: none;
+        }
+        .control-btn:hover { background: #f4f4f4; }
+        .control-btn.active { background: #007bff; color: white; border-color: #007bff; }
+        .control-btn.locating {
+            animation: pulse 1.5s infinite;
+        }
+        @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(0,123,255,0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(0,123,255,0); }
+            100% { box-shadow: 0 0 0 0 rgba(0,123,255,0); }
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">Đang tải dữ liệu VN 2025...</div>
+    <div id="dashboard">
+        <h2>Tìm kiếm & Thống kê</h2>
+        <div class="form-group">
+            <label for="start-time">Từ ngày:</label>
+            <input type="datetime-local" id="start-time">
+        </div>
+        <div class="form-group">
+            <label for="end-time">Đến ngày:</label>
+            <input type="datetime-local" id="end-time">
+        </div>
+        <div class="form-group">
+            <button id="search-button">Tìm kiếm</button>
+            <button id="reset-button">Reset</button>
+        </div>
+        <h2>Thống kê theo Literatura/Huyện</h2>
+        <canvas id="district-chart"></canvas>
+    </div>
+    <div id="map">
+        <!-- Nút điều khiển -->
+        <div class="control-buttons">
+            <div id="toggle-satellite" class="control-btn" title="Chuyển lớp vệ tinh">Satellite</div>
+            <div id="locate-me" class="control-btn" title="Tìm vị trí của tôi">My Location</div>
+        </div>
+    </div>
+
+    <script>
+        // Khởi tạo bản đồ
+        const map = L.map('map', {
+            center: [10.823, 106.629],
+            zoom: 6,
+            zoomControl: false
+        });
+        L.control.zoom({ position: 'bottomleft' }).addTo(map);
+
+        // Lớp nền OSM
+        const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(map);
+
+        // Lớp vệ tinh
+        const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            attribution: 'Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community'
+        });
+
+        let isSatellite = false;
+        let userLocationMarker = null;
+        let userLocationCircle = null;
+
+        // Nút vệ tinh
+        document.getElementById('toggle-satellite').onclick = () => {
+            const btn = document.getElementById('toggle-satellite');
+            if (isSatellite) {
+                map.removeLayer(satelliteLayer);
+                map.addLayer(osmLayer);
+                btn.classList.remove('active');
+                btn.title = 'Chuyển lớp vệ tinh';
+            } else {
+                map.removeLayer(osmLayer);
+                map.addLayer(satelliteLayer);
+                btn.classList.add('active');
+                btn.title = 'Chuyển về bản đồ thường';
+            }
+            isSatellite = !isSatellite;
+        };
+
+        // Nút định vị
+        const locateBtn = document.getElementById('locate-me');
+        locateBtn.onclick = () => {
+            locateBtn.classList.add('locating');
+            map.locate({ setView: true, maxZoom: 16, timeout: 15000 });
+        };
+
+        map.on('locationfound', (e) => {
+            locateBtn.classList.remove('locating');
+            locateBtn.classList.add('active');
+
+            const radius = e.accuracy / 2;
+            const latlng = e.latlng;
+
+            if (userLocationMarker) map.removeLayer(userLocationMarker);
+            if (userLocationCircle) map.removeLayer(userLocationCircle);
+
+            userLocationMarker = L.marker(latlng, {
+                icon: L.divIcon({
+                    className: 'user-location-marker',
+                    html: '<div style="background:#007bff;width:12px;height:12px;border-radius:50%;border:3px solid white;box-shadow:0 0 8px rgba(0,0,0,0.5);"></div>',
+                    iconSize: [18, 18],
+                    iconAnchor: [9, 9]
+                })
+            }).addTo(map);
+
+            userLocationCircle = L.circle(latlng, radius, {
+                color: '#007bff', fillColor: '#007bff', fillOpacity: 0.15, weight: 2
+            }).addTo(map);
+
+            userLocationMarker.bindPopup(`<b>Vị trí của bạn</b><br>Độ chính xác: ±${Math.round(radius)}m`).openPopup();
+
+            setTimeout(() => {
+                if (confirm("Báo cáo tai nạn tại vị trí hiện tại?")) {
+                    map.fire('contextmenu', { latlng });
+                }
+            }, 1000);
+        });
+
+        map.on('locationerror', () => {
+            locateBtn.classList.remove('locating', 'active');
+            alert('Không thể xác định vị trí. Vui lòng bật GPS và cấp quyền truy cập.');
+        });
+
+        // Layers
+        let markersLayer = L.layerGroup().addTo(map);
+        let heatmapLayer;
+        let districtsLayer = L.layerGroup().addTo(map);
+        let districtChart;
+        let allAccidentData = [];
+        let allDistrictData = [];
+        let loaiTaiNanData = [];
+        let vnGeoJSON = null;
+        let newAccidentPopup = L.popup({ className: 'new-accident-popup' });
+
+        // CSRF
+        function getCookie(name) {
+            let cookieValue = null;
+            if (document.cookie && document.cookie !== '') {
+                const cookies = document.cookie.split(';');
+                for (let i = 0; i < cookies.length; i++) {
+                    const cookie = cookies[i].trim();
+                    if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                        cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                        break;
+                    }
+                }
+            }
+            return cookieValue;
+        }
+        const csrftoken = getCookie('csrftoken') || '{{ csrf_token }}';
+
+        // API Helper
+        async function fetchAPI(url, options = {}) {
+            try {
+                const response = await fetch(url, options);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return await response.json();
+            } catch (error) {
+                console.error("API Error:", url, error);
+                return [];
+            }
+        }
+
+        // Load dữ liệu
+        async function loadLoaiTaiNan() {
+            if (loaiTaiNanData.length === 0) loaiTaiNanData = await fetchAPI('/api/loai-tai-nan/');
+            return loaiTaiNanData;
+        }
+
+        async function loadAccidentData(url = '/api/tai-nan/') {
+            showLoading();
+            allAccidentData = await fetchAPI(url);
+            drawAccidents(allAccidentData);
+            hideLoading();
+        }
+
+        async function loadDistrictData() {
+            showLoading();
+            allDistrictData = await fetchAPI('/api/thong-ke-quan/');
+            drawDistricts(allDistrictData);
+            drawChart(allDistrictData);
+            hideLoading();
+        }
+
+        async function loadVnGeoJSON() {
+            try {
+                showLoading();
+                const backendResponse = await fetchAPI('/api/load-vn-geojson/');
+                if (backendResponse.status === 'success') {
+                    const response = await fetch('https://github.com/wmgeolab/geoBoundaries/raw/9469f09/releaseData/gbOpen/VNM/ADM1/geoBoundaries-VNM-ADM1.geojson');
+                    vnGeoJSON = await response.json();
+                    drawDistrictsFromGeoJSON(vnGeoJSON);
+                } else {
+                    throw new Error(backendResponse.error || 'Unknown');
+                }
+            } catch (e) {
+                console.error("Lỗi GeoJSON:", e);
+                alert(`Lỗi tải ranh giới: ${e.message}. Dùng dữ liệu DB.`);
+                await loadDistrictData();
+            } finally {
+                hideLoading();
+            }
+        }
+
+        function drawAccidents(accidents) {
+            markersLayer.clearLayers();
+            if (heatmapLayer) map.removeLayer(heatmapLayer);
+            if (!accidents || accidents.length === 0) return;
+
+            let heatPoints = [];
+            accidents.forEach(acc => {
+                const { lat, lng, loai_tai_nan, thoi_gian, muc_do_thiet_hai } = acc;
+                heatPoints.push([lat, lng, muc_do_thiet_hai / 3]);
+
+                const iconUrl = loai_tai_nan?.icon_marker || '/static/icons/default-marker.png';
+                const icon = L.icon({ iconUrl, iconSize: [32, 32], iconAnchor: [16, 32], popupAnchor: [0, -32] });
+                const popup = `
+                    <b>Vụ tai nạn</b><br>
+                    <b>Thời gian:</b> ${new Date(thoi_gian).toLocaleString('vi-VN')}<br>
+                    <b>Loại:</b> ${loai_tai_nan?.ten_loai || 'N/A'}<br>
+                    <b>Mức độ:</b> ${['', 'Nhẹ', 'Trung bình', 'Nghiêm trọng'][muc_do_thiet_hai]}
+                `;
+                L.marker([lat, lng], { icon }).bindPopup(popup).addTo(markersLayer);
+            });
+
+            heatmapLayer = L.heatLayer(heatPoints, { radius: 25, blur: 15, maxZoom: 18 });
+            toggleLayers();
+        }
+
+        function getColor(count) {
+            return count > 50 ? '#800026' : count > 30 ? '#BD0026' : count > 20 ? '#E31A1C' : count > 10 ? '#FC4E2A' : count > 5 ? '#FD8D3C' : count > 0 ? '#FEB24C' : '#FFEDA0';
+        }
+
+        function drawDistrictsFromGeoJSON(geojson) {
+            districtsLayer.clearLayers();
+            if (!geojson) return;
+
+            L.geoJSON(geojson, {
+                style: () => ({ fillColor: '#FFEDA0', weight: 2, opacity: 1, color: 'white', dashArray: '3', fillOpacity: 0.7 }),
+                onEachFeature: (feature, layer) => {
+                    layer.bindPopup(`<b>${feature.properties.name}</b><br>Số vụ: 0`);
+                }
+            }).addTo(districtsLayer);
+            toggleLayers();
+        }
+
+        function drawDistricts(districts) {
+            districtsLayer.clearLayers();
+            if (!districts || districts.length === 0) return;
+
+            districts.forEach(d => {
+                if (d.vung_ranh_gioi) {
+                    try {
+                        const geojson = JSON.parse(d.vung_ranh_gioi);
+                        geojson.properties = { name: d.ten_quan_huyen, so_vu_tai_nan: d.so_vu_tai_nan || 0 };
+                        L.geoJSON(geojson, {
+                            style: () => ({ fillColor: getColor(d.so_vu_tai_nan || 0), weight: 2, color: 'white', fillOpacity: 0.7 })
+                        }).bindPopup(`<b>${d.ten_quan_huyen}</b><br>Số vụ: ${d.so_vu_tai_nan || 0}`).addTo(districtsLayer);
+                    } catch (e) {
+                        console.error("GeoJSON lỗi:", d.ten_quan_huyen, e);
+                    }
+                }
+            });
+            toggleLayers();
+        }
+
+        function drawChart(districts) {
+            const ctx = document.getElementById('district-chart').getContext('2d');
+            const labels = districts.map(d => d.ten_quan_huyen);
+            const data = districts.map(d => d.so_vu_tai_nan || 0);
+
+            if (districtChart) districtChart.destroy();
+
+            districtChart = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Số vụ tai nạn', data, backgroundColor: 'rgba(255, 99, 132, 0.2)', borderColor: 'rgba(255, 99, 132, 1)', borderWidth: 1 }] },
+                options: { responsive: true, scales: { y: { beginAtZero: true } } }
+            });
+        }
+
+        function toggleLayers() {
+            const zoom = map.getZoom();
+            if (zoom < 8) {
+                if (heatmapLayer && !map.hasLayer(heatmapLayer)) map.addLayer(heatmapLayer);
+                if (!map.hasLayer(districtsLayer)) map.addLayer(districtsLayer);
+                if (map.hasLayer(markersLayer)) map.removeLayer(markersLayer);
+            } else {
+                if (heatmapLayer && map.hasLayer(heatmapLayer)) map.removeLayer(heatmapLayer);
+                if (map.hasLayer(districtsLayer)) map.removeLayer(districtsLayer);
+                if (!map.hasLayer(markersLayer)) map.addLayer(markersLayer);
+            }
+        }
+        map.on('zoomend', toggleLayers);
+
+        // Tìm kiếm
+        document.getElementById('search-button').onclick = () => {
+            const start = document.getElementById('start-time').value;
+            const end = document.getElementById('end-time').value;
+            if (start && end) {
+                const url = `/api/tai-nan/?start_time=${new Date(start).toISOString()}&end_time=${new Date(end).toISOString()}`;
+                loadAccidentData(url);
+            } else {
+                alert("Vui lòng chọn cả hai thời điểm!");
+            }
+        };
+
+        document.getElementById('reset-button').onclick = () => {
+            document.getElementById('start-time').value = '';
+            document.getElementById('end-time').value = '';
+            loadAccidentData();
+        };
+
+        // Thêm tai nạn
+        map.on('contextmenu', async (e) => {
+            const latlng = e.latlng;
+            await loadLoaiTaiNan();
+
+            const formHtml = `
+                <h4>Thêm vụ tai nạn</h4>
+                <small>${latlng.lat.toFixed(5)}, ${latlng.lng.toFixed(5)}</small>
+                <form id="new-accident-form">
+                    <input type="hidden" id="form-lat" value="${latlng.lat}">
+                    <input type="hidden" id="form-lng" value="${latlng.lng}">
+                    <label>Loại tai nạn:</label>
+                    <select id="form-loai" required>
+                        <option value="">-- Chọn --</option>
+                        ${loaiTaiNanData.map(l => `<option value="${l.id}">${l.ten_loai}</option>`).join('')}
+                    </select>
+                    <label>Thời gian:</label>
+                    <input type="datetime-local" id="form-thoi-gian" required>
+                    <label>Mức độ:</label>
+                    <select id="form-muc-do" required>
+                        <option value="1">Nhẹ</option>
+                        <option value="2">Trung bình</option>
+                        <option value="3">Nghiêm trọng</option>
+                    </select>
+                    <label>Mô tả:</label>
+                    <textarea id="form-mo-ta" rows="2"></textarea>
+                    <button type="submit">Lưu</button>
+                </form>
+            `;
+
+            newAccidentPopup.setLatLng(latlng).setContent(formHtml).openOn(map);
+
+            setTimeout(() => {
+                document.getElementById('new-accident-form').onsubmit = async (ev) => {
+                    ev.preventDefault();
+                    const loai = document.getElementById('form-loai').value;
+                    const time = document.getElementById('form-thoi-gian').value;
+                    if (!loai || !time) return alert("Vui lòng điền đầy đủ!");
+
+                    let quan_huyen_id = null;
+                    if (vnGeoJSON && vnGeoJSON.features) {
+                        const pt = turf.point([latlng.lng, latlng.lat]);
+                        for (let feature of vnGeoJSON.features) {
+                            if (turf.booleanPointInPolygon(pt, feature)) {
+                                const name = feature.properties.name;
+                                const districts = await fetchAPI('/api/thong-ke-quan/');
+                                const district = districts.find(d => d.ten_quan_huyen === name);
+                                if (district) quan_huyen_id = district.id;
+                                break;
+                            }
+                        }
+                    }
+
+                    const data = {
+                        lat: parseFloat(document.getElementById('form-lat').value),
+                        lng: parseFloat(document.getElementById('form-lng').value),
+                        thoi_gian: new Date(time).toISOString(),
+                        muc_do_thiet_hai: parseInt(document.getElementById('form-muc-do').value),
+                        mo_ta: document.getElementById('form-mo-ta').value,
+                        loai_tai_nan: parseInt(loai),
+                        quan_huyen: quan_huyen_id
+                    };
+
+                    const result = await fetchAPI('/api/tai-nan/', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrftoken },
+                        body: JSON.stringify(data)
+                    });
+
+                    if (result && result.id) {
+                        alert(`Thêm thành công!`);
+                        map.closePopup();
+                        loadAccidentData();
+                        loadDistrictData();
+                    } else {
+                        alert("Lỗi khi thêm.");
+                    }
+                };
+            }, 0);
+        });
+
+        function showLoading() { document.getElementById('loading').style.display = 'block'; }
+        function hideLoading() { document.getElementById('loading').style.display = 'none'; }
+
+        async function init() {
+            await loadVnGeoJSON();
+            await loadLoaiTaiNan();
+            await loadAccidentData();
+            await loadDistrictData();
+        }
+        init();
+    </script>
+</body>
+</html>
